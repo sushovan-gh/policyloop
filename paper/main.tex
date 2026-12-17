@@ -1,0 +1,227 @@
+\documentclass[11pt]{article}
+
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{natbib}
+\usepackage{hyperref}
+\usepackage{microtype}
+\usepackage{xcolor}
+
+\hypersetup{
+  colorlinks=true,
+  linkcolor=blue!60!black,
+  citecolor=blue!60!black,
+  urlcolor=blue!60!black
+}
+
+\title{\textbf{PolicyLoop: Closed-Loop Off-Policy Evaluation and Failure-Mined Release Gating for Agentic and RAG Systems}}
+
+\author{
+  Sushovan Mandal \\
+  Independent Researcher \\
+  \texttt{https://github.com/sushovan-gh/policyloop}
+}
+
+\date{December 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Iterating safely on production retrieval-augmented generation (RAG) pipelines and multi-step tool-use agents requires answering two coupled questions before live rollout: (i) whether a candidate prompt, retriever, or routing policy improves expected utility over the deployed policy, and (ii) whether it introduces regressions on rare, high-severity failure slices observed in past traffic. Live A/B testing is costly and exposes users to degraded responses, whereas uncalibrated offline proxies suffer from covariate shift, high-variance importance weights, and blind spots on tail slices. We present \textbf{PolicyLoop}, an open-source closed-loop evaluation and release-gating framework that unifies $K$-fold cross-fitted Doubly Robust (DR) and Step-wise DR off-policy evaluation (OPE), finite-sample uncertainty and propensity-overlap diagnostics (Kish's effective sample size and Generalized Pareto tail index $\hat{k}$), and automated failure mining into SHA-256-versioned regression suites. Crucially, PolicyLoop evaluates mined failure slices on unconditioned context strata from logged traffic to avoid post-outcome selection bias in importance weights. Across three reproducible local benchmarks---contextual 9-action RAG routing, 3--5 step tool-use agent trajectories, and 8-round closed-loop deployment---cross-fitted DR reduces RMSE by $3.5\times$--$6.1\times$ relative to IPS while preserving nominal 95\% confidence interval coverage, Step-DR reduces horizon-5 high-shift RMSE by $7.9\times$ over Trajectory IPS, and PolicyLoop's combined DR + ESS + failure-slice gate cuts false promotions by 51\% and slice-regressing deployments by 54\% relative to DR-only gating while lifting worst-slice reward by $+0.048$.
+\end{abstract}
+
+\section{Introduction}
+Production AI applications increasingly compose retrieval strategies, prompt templates, model tiers, and multi-step tool calls into stochastic decision policies \citep{lewis2020retrieval}. In practice, engineering teams frequently propose candidate updates---such as switching from BM25 to hybrid dense-sparse retrieval, tightening citation instructions, or adjusting model routing thresholds---and must decide whether to promote each candidate over the currently deployed policy $\pi_0$.
+
+Relying solely on online A/B tests is slow, costly, and exposes live users to regressions on rare but critical query slices (e.g., temporal freshness queries, ambiguous questions, or out-of-domain inputs). Conversely, standard static offline test sets quickly become stale and fail to reflect the real traffic distribution or newly discovered production failures. Off-Policy Evaluation (OPE) offers a principled bridge by estimating the expected return $V(\pi_e)$ of a candidate policy $\pi_e$ from trajectories logged under $\pi_0$ \citep{horvitz1952generalization,dudik2011doubly,jiang2016doubly}. Yet deploying OPE as an automated release gate in production AI systems faces three practical hazards:
+\begin{enumerate}
+  \item \textbf{Variance and propensity collapse:} Plain Inverse Propensity Scoring (IPS) suffers severe variance under low policy overlap or multi-step horizons, while aggressive weight clipping introduces large downward bias \citep{ionides2008truncated}.
+  \item \textbf{In-sample overfitting and miscalibrated uncertainty:} Direct Method (DM) reward models under-cover when misspecified, and naive Doubly Robust (DR) estimators that fit and evaluate $\hat{q}(s,a)$ on the same logs inherit overfitting bias \citep{chernozhukov2018double}.
+  \item \textbf{Aggregate-vs.-slice masking:} Even an unbiased overall DR gate can promote a \textquotedblleft shortcut\textquotedblright{} policy that improves average reward on common query domains while severely degrading rare failure slices. Furthermore, naively running IPS/DR on a subset of logs filtered by low observed reward ($r < \tau$) introduces post-outcome selection bias because $\pi_0(a|s)$ is no longer the conditional action distribution given $r < \tau$.
+\end{enumerate}
+
+We address these challenges with \textbf{PolicyLoop}, an open-source Python framework (\texttt{policyloop}) implementing a complete closed-loop workflow: \emph{deploy $\to$ log trajectories $\to$ mine failures into versioned suites $\to$ evaluate candidates via cross-fitted OPE + overlap diagnostics + unbiased slice non-regression $\to$ gate promotion}. Our contributions are:
+\begin{itemize}
+  \item A unified, cleanly typed OPE engine covering DM, IPS, SNIPS, cIPS, $K$-fold cross-fitted DR, and multi-step Trajectory IPS, PDIS, WPDIS, and cross-fitted backward-FQE Step-DR, paired with BCa/percentile bootstrap and delta-method confidence intervals, Kish's ESS, and Generalized Pareto $\hat{k}$ diagnostics.
+  \item A closed-loop failure miner that versions deduplicated failure trajectories with SHA-256 provenance manifests and pairs them with a statistical \texttt{ReleaseGate} that evaluates mined failure modes on unconditioned context slices to preserve unbiasedness.
+  \item Three deterministic, zero-API-key local benchmarks quantifying scaling, horizon variance, and multi-round deployment safety, enabling full independent reproduction of every table and figure in this paper.
+\end{itemize}
+
+\section{Problem Formulation}
+We model both single-step contextual RAG routing and multi-step tool-use agents within a finite-horizon Markov Decision Process (MDP) $(\mathcal{S}, \mathcal{A}, P, R, \gamma, H)$, where contextual RAG corresponds to $H=1$. At step $t \in \{0, \dots, H-1\}$, the system observes state/context $s_t \in \mathcal{S}$ (e.g., query domain, complexity, ambiguity, evidence coverage, or remaining budget), samples discrete action $a_t \sim \pi_0(\cdot \mid s_t)$ (e.g., retriever $\times$ prompt $\times$ tool choice) with logged propensity $\pi_0(a_t \mid s_t) > 0$, and observes scalar reward $r_t \in \mathbb{R}$ alongside operational metadata (latency, token cost, failure tags).
+
+Given $N$ logged trajectories $\mathcal{D} = \{\tau_i\}_{i=1}^N$ collected under $\pi_0$, where $\tau_i = \{(s_{i,t}, a_{i,t}, \pi_0(a_{i,t}|s_{i,t}), r_{i,t})\}_{t=0}^{H_i-1}$ and discounted return $G_i = \sum_{t=0}^{H_i-1} \gamma^t r_{i,t}$, our goal is twofold:
+\begin{enumerate}
+  \item Estimate the candidate policy value $V(\pi_e) = \mathbb{E}_{\tau \sim \pi_e}[G(\tau)]$ and paired policy improvement $\Delta = V(\pi_e) - V(\pi_0)$ with valid $(1-\alpha)$ confidence intervals.
+  \item Ensure non-regression on every active context slice $S_m \subseteq \mathcal{S}$ discovered from production failures, i.e., $\Delta_m = V(\pi_e \mid s_0 \in S_m) - V(\pi_0 \mid s_0 \in S_m) \ge -\delta_{\text{tol}}$.
+\end{enumerate}
+
+\section{Off-Policy Estimators and Uncertainty Quantification}
+\subsection{Contextual Estimators ($H=1$)}
+Let $w_i = \pi_e(a_i \mid x_i) / \pi_0(a_i \mid x_i)$ denote the importance ratio for logged sample $i$. PolicyLoop implements five contextual estimators:
+\begin{align}
+  \hat{V}_{\text{DM}} &= \frac{1}{N} \sum_{i=1}^N \hat{v}^{(-k_i)}(x_i), \qquad \hat{v}^{(-k_i)}(x_i) = \sum_{a \in \mathcal{A}} \pi_e(a \mid x_i)\,\hat{q}^{(-k_i)}(x_i, a), \\
+  \hat{V}_{\text{IPS}} &= \frac{1}{N} \sum_{i=1}^N w_i r_i, \qquad \hat{V}_{\text{SNIPS}} = \frac{\sum_{i=1}^N w_i r_i}{\sum_{i=1}^N w_i}, \qquad \hat{V}_{\text{cIPS}} = \frac{1}{N} \sum_{i=1}^N \min(w_i, M)\, r_i, \\
+  \hat{V}_{\text{DR}} &= \frac{1}{N} \sum_{i=1}^N \Big[ \hat{v}^{(-k_i)}(x_i) + w_i \big(r_i - \hat{q}^{(-k_i)}(x_i, a_i)\big) \Big].
+\end{align}
+Following \citet{chernozhukov2018double}, the nuisance reward model $\hat{q}^{(-k_i)}(x, a)$ is estimated via $K$-fold cross-fitting (default $K=5$), ensuring that the prediction on sample $i$ is trained strictly out-of-fold. This removes in-sample overfitting bias while retaining the double-robustness property \citep{dudik2011doubly}: $\hat{V}_{\text{DR}}$ is consistent if either the propensities $\pi_0$ or the reward model $\hat{q}$ are correctly specified, and achieves lower variance than IPS whenever $\hat{q}$ explains a non-trivial fraction of reward variance.
+
+\subsection{Multi-Step Trajectory Estimators ($H > 1$)}
+For multi-step agent trajectories, define the cumulative step importance ratio $\rho_{i, 0:t} = \prod_{u=0}^t \frac{\pi_e(a_{i,u} \mid s_{i,u})}{\pi_0(a_{i,u} \mid s_{i,u})}$ with $\rho_{i, 0:-1} = 1$. PolicyLoop implements Trajectory IPS ($\frac{1}{N}\sum_i \rho_{i,0:H_i-1} G_i$), Per-Decision IPS (PDIS) \citep{precup2000eligibility}, Weighted PDIS (WPDIS), and Step-wise Doubly Robust (Step-DR) \citep{jiang2016doubly,thomas2016data}:
+\begin{equation}
+  \hat{V}_{\text{Step-DR}} = \frac{1}{N} \sum_{i=1}^N \sum_{t=0}^{H_i-1} \gamma^t \Big[ \rho_{i, 0:t-1}\,\hat{v}_t^{(-k_i)}(s_{i,t}) + \rho_{i, 0:t}\,\big(r_{i,t} - \hat{q}_t^{(-k_i)}(s_{i,t}, a_{i,t})\big) \Big].
+\end{equation}
+To estimate $\hat{q}_t(s_t, a_t) \approx Q_t^{\pi_e}(s_t, a_t)$ without trajectory leakage, PolicyLoop performs trajectory-level $K$-fold cross-fitted backward Fitted Q-Evaluation (FQE), regressing $r_{i,t} + \gamma \sum_a \pi_e(a \mid s_{i,t+1})\hat{q}_{t+1}(s_{i,t+1}, a)$ from $t=H-1$ down to $t=0$ on each training fold.
+
+\subsection{Uncertainty Intervals and Overlap Diagnostics}
+For every estimator, PolicyLoop exposes per-trajectory influence-function scores $\psi_i$ (using the delta-method influence function for SNIPS \citep{swaminathan2015self} and WPDIS), enabling both asymptotic normal CIs and nonparametric percentile or bias-corrected and accelerated (BCa) bootstrap CIs \citep{efron1987better} for both $V(\pi_e)$ and paired policy improvement $\Delta = V(\pi_e) - V(\pi_0)$.
+
+Because asymptotic intervals can under-cover when importance weights are heavy-tailed \citep{thomas2015high}, PolicyLoop computes three propensity-support diagnostics:
+\begin{itemize}
+  \item \textbf{Kish's Effective Sample Size (ESS)} \citep{kish1965survey}: $\text{ESS} = (\sum_i w_i)^2 / \sum_i w_i^2$, alongside normalized ratio $\text{ESS}/N$.
+  \item \textbf{Overlap violation rate:} fraction of samples where $\pi_e(a_i \mid s_i) > \tau_{\min}$ while $\pi_0(a_i \mid s_i) < \tau_{\min}$.
+  \item \textbf{Pareto tail index $\hat{k}$:} Generalized Pareto distribution shape fit to the upper 20\% tail of importance weights \citep{vehtari2024pareto}; $\hat{k} > 0.7$ flags heavy-tailed weights where finite-sample variance is unreliable.
+\end{itemize}
+
+\section{Closed-Loop Failure Mining and Statistical Release Gating}
+\subsection{Versioned Failure Mining}
+At the end of each deployment round $t$, \texttt{FailureMiner} ingests logged trajectories $\mathcal{D}_t$ and identifies failures via reward thresholds ($G_i < \tau_r$), explicit outcome/safety tags, cost-utility violations, or metadata predicates (\texttt{retrieval\_miss}, \texttt{long\_context\_truncation}, \texttt{tool\_timeout\_loop}, \texttt{citation\_drift}, \texttt{ambiguous\_query}). Failures are deduplicated by context-action signature, merged monotonically with parent suite $v_{t-1}$, and serialized to \texttt{suite\_v}$t$\texttt{.jsonl} alongside \texttt{manifest\_v}$t$\texttt{.json} containing slice counts, parent version, and a verified SHA-256 content digest.
+
+\subsection{Unbiased Failure-Slice Release Gating}
+Given logged traffic $\mathcal{D}_t$, candidate $\pi_e$, and mined suite $v_t$, \texttt{ReleaseGate} executes three sequential checks:
+\begin{enumerate}
+  \item \textbf{Support validity gate:} If $\text{ESS} < \text{ESS}_{\min}$, $\text{ESS}/N < \rho_{\min}$, overlap violation exceeds $\eta_{\max}$, or $\hat{k} > k_{\max}$, return \texttt{HOLD\_LOW\_SUPPORT} (refusing automated promotion when OPE lacks statistical support).
+  \item \textbf{Failure-slice non-regression gate:} For every active failure slice $m$ present in suite $v_t$, \texttt{ReleaseGate} extracts the \emph{unconditioned} trajectories belonging to context slice $m$ from $\mathcal{D}_t$ (avoiding post-outcome selection bias on $r < \tau_r$) and computes the paired slice improvement $\widehat{\Delta}_m$ and CI $[\text{LCB}_m, \text{UCB}_m]$. If $\widehat{\Delta}_m < -\delta_{\text{tol}}$ and $\text{UCB}_m < \delta_{\text{tol}}$ on any slice with sufficient slice ESS, return \texttt{REJECT\_REGRESSION}.
+  \item \textbf{Overall statistical gain gate:} If the paired overall improvement lower confidence bound satisfies $\text{LCB}_{\text{overall}} > \Delta_{\min}$, return \texttt{PROMOTE}; otherwise return \texttt{REJECT\_NO\_GAIN}.
+\end{enumerate}
+
+\section{Experimental Setup and Results}
+All experiments are deterministic, CPU-only, and reproducible via \texttt{policyloop run-benchmark --suite all}.
+
+\subsection{Benchmark 1: Contextual RAG Policy OPE}
+We construct a 5-domain contextual RAG routing environment (\texttt{factual\_lookup} 34\%, \texttt{multi\_hop\_synthesis} 24\%, \texttt{temporal\_freshness} 16\%, \texttt{ambiguous} 16\%, \texttt{out\_of\_domain} 10\%) with 8-dimensional contexts (domain indicators plus continuous complexity, ambiguity, and freshness features) and 9 actions (3 retrievers $\times$ 3 prompt styles) with nonlinear interaction rewards and action cost penalties. Ground-truth candidate value $V(\pi_e) = 0.7469$ is computed via $10^5$ Monte Carlo rollouts. We evaluate DM (ridge), IPS, SNIPS, cIPS ($M=10$), and 5-fold cross-fitted DR across $N \in \{250, 500, 1000, 2500, 5000, 10000\}$ (30 trials/cell) under moderate overlap ($\epsilon_0=0.22, \tau_0=1.1$, $\text{ESS}/N \approx 0.40$) and low overlap ($\epsilon_0=0.06, \tau_0=0.75$, $\text{ESS}/N \approx 0.057$).
+
+\begin{table}[t]
+\centering
+\caption{Contextual RAG OPE performance across sample sizes and overlap regimes (30 trials/cell; true $V(\pi_e) = 0.7469$).}
+\label{tab:rag_ope}
+\small
+\begin{tabular}{llrrrrrr}
+\toprule
+Regime & $N$ & Estimator & Bias & RMSE & 95\% Cov. & CI Width & Mean ESS \\
+\midrule
+Moderate ($\epsilon_0=0.22$) & 500 & DM (Ridge) & $+0.0032$ & 0.0094 & 40.0\% & 0.0106 & 202.2 \\
+ & 500 & IPS & $+0.0048$ & 0.0489 & 93.3\% & 0.1939 & 202.2 \\
+ & 500 & SNIPS & $+0.0032$ & 0.0122 & 96.7\% & 0.0515 & 202.2 \\
+ & 500 & \textbf{Cross-Fitted DR} & $+0.0037$ & \textbf{0.0114} & \textbf{93.3\%} & \textbf{0.0451} & 202.2 \\
+\cmidrule{2-8}
+Moderate ($\epsilon_0=0.22$) & 2,500 & DM (Ridge) & $-0.0005$ & 0.0044 & 40.0\% & 0.0038 & 1,009.1 \\
+ & 2,500 & IPS & $-0.0017$ & 0.0258 & 93.3\% & 0.0859 & 1,009.1 \\
+ & 2,500 & SNIPS & $-0.0012$ & 0.0062 & 96.7\% & 0.0231 & 1,009.1 \\
+ & 2,500 & \textbf{Cross-Fitted DR} & $-0.0002$ & \textbf{0.0042} & \textbf{96.7\%} & \textbf{0.0185} & 1,009.1 \\
+\cmidrule{2-8}
+Moderate ($\epsilon_0=0.22$) & 10,000 & DM (Ridge) & $+0.0000$ & 0.0022 & 23.3\% & 0.0018 & 4,026.8 \\
+ & 10,000 & IPS & $+0.0028$ & 0.0101 & 93.3\% & 0.0432 & 4,026.8 \\
+ & 10,000 & SNIPS & $+0.0008$ & 0.0029 & 100.0\% & 0.0116 & 4,026.8 \\
+ & 10,000 & \textbf{Cross-Fitted DR} & $+0.0001$ & \textbf{0.0022} & \textbf{100.0\%} & \textbf{0.0092} & 4,026.8 \\
+\midrule
+Low ($\epsilon_0=0.06$) & 500 & IPS & $-0.0039$ & 0.1896 & 80.0\% & 0.5964 & 29.6 \\
+ & 500 & cIPS ($M=10$) & $-0.2867$ & 0.2953 & 6.7\% & 0.2359 & 29.6 \\
+ & 500 & SNIPS & $-0.0085$ & 0.0370 & 90.0\% & 0.1284 & 29.6 \\
+ & 500 & \textbf{Cross-Fitted DR} & $-0.0107$ & \textbf{0.0349} & \textbf{83.3\%} & \textbf{0.1378} & 29.6 \\
+\cmidrule{2-8}
+Low ($\epsilon_0=0.06$) & 10,000 & DM (Ridge) & $-0.0020$ & 0.0072 & 3.3\% & 0.0019 & 568.5 \\
+ & 10,000 & IPS & $-0.0044$ & 0.0257 & 100.0\% & 0.1357 & 568.5 \\
+ & 10,000 & cIPS ($M=10$) & $-0.2860$ & 0.2863 & 0.0\% & 0.0536 & 568.5 \\
+ & 10,000 & SNIPS & $-0.0031$ & 0.0082 & 96.7\% & 0.0303 & 568.5 \\
+ & 10,000 & \textbf{Cross-Fitted DR} & $-0.0021$ & \textbf{0.0073} & \textbf{96.7\%} & \textbf{0.0252} & 568.5 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\textwidth]{figures/fig1_ope_scaling.pdf}
+  \caption{Contextual RAG OPE scaling across sample size $N$ and overlap regimes (30 trials/cell). Cross-fitted DR matches DM's low RMSE while maintaining calibrated 95\% CI coverage, whereas DM severely under-covers (3.3\%--40.0\%) and cIPS incurs heavy clipping bias under low overlap.}
+  \label{fig:ope_scaling}
+\end{figure}
+
+Table~\ref{tab:rag_ope} and Figure~\ref{fig:ope_scaling} highlight three clear findings: (1) Cross-fitted DR reduces RMSE by $4.3\times$--$6.1\times$ over IPS under moderate overlap ($0.0042$ vs.\ $0.0258$ at $N=2{,}500$; $0.0022$ vs.\ $0.0101$ at $N=10{,}000$) and $3.5\times$--$5.4\times$ under low overlap; (2) DM produces dangerously narrow intervals whose empirical coverage collapses to $3.3\%$--$40.0\%$; and (3) under low overlap ($\text{ESS}/N \approx 5.7\%$), clipping at $M=10$ introduces severe downward bias ($-0.2860$, $0.0\%$ coverage), underscoring why ESS-gated DR is preferable to blind weight clipping.
+
+\subsection{Benchmark 2: Multi-Step Tool-Use Agent Trajectory OPE}
+We simulate a 3--5 step tool-use agent (\texttt{fast\_search}, \texttt{deep\_search}, \texttt{verify\_citations}, \texttt{synthesize\_direct}, $\gamma=0.95$) with continuous state transitions (evidence coverage, verification score, cache staleness, budget, step progress) and stochastic failure modes (tool timeouts and citation drift). We evaluate Trajectory IPS, PDIS, WPDIS, and Cross-Fitted Step-DR across horizons $H \in \{3, 4, 5\}$ and two policy shift magnitudes ($N=1{,}000$ trajectories/trial, 25 trials/cell, $3\times 10^4$ MC rollouts for ground truth).
+
+\begin{table}[t]
+\centering
+\caption{Multi-step agent trajectory OPE ($N=1{,}000$ trajectories/trial, 25 trials/cell).}
+\label{tab:agent_ms}
+\small
+\begin{tabular}{llrrrrrr}
+\toprule
+Shift Regime & Horizon $H$ & True $V(\pi_e)$ & Traj.\ IPS RMSE & PDIS RMSE & WPDIS RMSE & \textbf{Step-DR RMSE} & Step-DR 95\% Cov. \\
+\midrule
+Moderate & 3 & 0.6995 & 0.0304 & 0.0284 & 0.0153 & \textbf{0.0096} & 96.0\% \\
+Moderate & 4 & 0.9556 & 0.0391 & 0.0333 & 0.0160 & \textbf{0.0113} & 92.0\% \\
+Moderate & 5 & 1.2404 & 0.0619 & 0.0509 & 0.0173 & \textbf{0.0118} & 96.0\% \\
+\midrule
+High & 3 & 0.7696 & 0.0559 & 0.0496 & 0.0126 & \textbf{0.0091} & 100.0\% \\
+High & 4 & 1.0472 & 0.0854 & 0.0691 & 0.0213 & \textbf{0.0169} & 88.0\% \\
+High & 5 & 1.3258 & 0.1676 & 0.1222 & 0.0365 & \textbf{0.0213} & 96.0\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\textwidth]{figures/fig2_multistep_horizon.pdf}
+  \caption{Multi-step agent trajectory OPE RMSE versus horizon length $H$ under moderate and high policy shift. Importance-weight variance grows exponentially with horizon for Trajectory IPS and PDIS, whereas Cross-Fitted Step-DR remains tightly bounded.}
+  \label{fig:multistep}
+\end{figure}
+
+As shown in Table~\ref{tab:agent_ms} and Figure~\ref{fig:multistep}, Trajectory IPS and PDIS degrade rapidly as cumulative ratios compound across steps (mean ESS drops from $647.8$ at $H=3$ moderate shift to $90.5$ at $H=5$ high shift). Cross-Fitted Step-DR consistently achieves the lowest RMSE across every cell---reducing RMSE by $7.9\times$ over Trajectory IPS ($0.0213$ vs.\ $0.1676$) and $5.7\times$ over PDIS ($0.0213$ vs.\ $0.1222$) at $H=5$ under high shift---while preserving 88\%--100\% empirical CI coverage.
+
+\subsection{Benchmark 3: Closed-Loop Failure Mining and Release Gating}
+Finally, we simulate 8 sequential deployment rounds ($N=1{,}000$ logged queries/round, 20 seeds) over the 5-domain RAG environment. Candidate proposals across rounds mix balanced improvements, slice-regressing shortcuts (which increase overall mean reward on common \texttt{factual\_lookup}/\texttt{multi\_hop} queries while degrading rare \texttt{temporal\_freshness} and \texttt{out\_of\_domain} slices), noisy perturbations, and low-support risky shifts. We compare four gating strategies: (1) \emph{Naive Mean Deploy} (uncalibrated DM point estimate $>$ logged mean), (2) \emph{IPS-Only Gate}, (3) \emph{DR-Only Gate}, and (4) \emph{PolicyLoop} (DR + ESS/overlap support check + mined failure-slice non-regression gate).
+
+\begin{table}[t]
+\centering
+\caption{Closed-loop deployment safety and utility across 8 rounds (1,000 queries/round, 20 seeds).}
+\label{tab:closed_loop}
+\small
+\begin{tabular}{lrrrrr}
+\toprule
+Gating Strategy & Final Overall & Cumul.\ Reward & Final Worst-Slice & False Prom.\ Rate & Slice Reg.\ / Seed \\
+\midrule
+Naive Mean Deploy & 0.7762 & 5.7079 & 0.6167 & 18.4\% & 0.95 \\
+IPS-Only Gate & 0.7493 & 5.6163 & 0.6124 & 4.3\% & 0.20 \\
+DR-Only Gate & 0.7720 & 5.6908 & 0.5599 & 12.6\% & 0.65 \\
+\textbf{PolicyLoop (DR + ESS + Slice)} & \textbf{0.7521} & \textbf{5.6256} & \textbf{0.6081} & \textbf{6.2\%} & \textbf{0.30} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\textwidth]{figures/fig3_closed_loop_rounds.pdf}
+  \caption{Closed-loop 8-round deployment simulation (20 seeds). DR-Only gating suffers sharp worst-slice regressions in Rounds 6--8 (dropping to $0.5599$), whereas PolicyLoop blocks slice-regressing shortcuts and cuts false promotions by 51\% relative to DR-Only and 66\% relative to Naive Mean Deploy.}
+  \label{fig:closed_loop}
+\end{figure}
+
+Table~\ref{tab:closed_loop} and Figure~\ref{fig:closed_loop} quantify the aggregate-vs.-slice trade-off. Naive Mean Deploy and DR-Only Gate achieve slightly higher aggregate reward precisely because they promote slice-regressing shortcuts (18.4\% and 12.6\% false promotion rates, causing $0.95$ and $0.65$ slice regressions per seed, respectively, and collapsing DR-Only's final worst-slice reward to $0.5599$). IPS-Only has low false promotions (4.3\%) primarily due to wide, high-variance confidence intervals that also suppress legitimate gains. PolicyLoop strikes a principled balance: relative to DR-Only, it cuts false promotions by 51\% ($12.6\% \to 6.2\%$), reduces slice-regressing deployments by 54\% ($0.65 \to 0.30$), and recovers $+0.0482$ in final worst-slice reward ($0.5599 \to 0.6081$), while maintaining higher overall and cumulative reward than IPS-Only.
+
+\section{Limitations and Threats to Validity}
+PolicyLoop relies on three core OPE assumptions that practitioners must verify in production: (i) \emph{known logging propensities} $\pi_0(a \mid s)$ logged accurately at serving time (deterministic production routers require controlled $\epsilon$-exploration or randomized canary traffic); (ii) \emph{no unobserved confounders} between action selection and reward; and (iii) \emph{stationary context-reward dynamics} between the logging window and rollout window. Our local benchmarks use semi-synthetic environments so exact ground-truth $V(\pi_e)$ and slice rewards can be measured without external API bias; validating PolicyLoop on live production RAG traffic with LLM-as-judge and human-preference rewards is a natural next step.
+
+\section{Related Work}
+Off-policy evaluation builds on Horvitz--Thompson importance sampling \citep{horvitz1952generalization}, self-normalized IPS \citep{swaminathan2015self}, truncated importance sampling \citep{ionides2008truncated}, and Doubly Robust estimators for contextual bandits \citep{dudik2011doubly} and sequential MDPs \citep{precup2000eligibility,jiang2016doubly,thomas2016data}. High-confidence off-policy evaluation and safe policy improvement \citep{thomas2015high,thomas2015policy} establish lower-bound gating criteria, while double/debiased machine learning \citep{chernozhukov2018double} motivates cross-fitted nuisance estimation and PSIS \citep{vehtari2024pareto} provides tail-index diagnostics. PolicyLoop synthesizes these statistical foundations into an end-to-end engineering framework tailored to agentic and RAG systems, adding SHA-256-versioned failure mining and unbiased context-slice non-regression gating.
+
+\section{Conclusion}
+We presented PolicyLoop, an open-source closed-loop OPE and failure-mined release-gating framework for agentic and RAG systems. By combining cross-fitted DR and Step-DR estimators, finite-sample ESS and Pareto-$\hat{k}$ support checks, and unbiased failure-slice non-regression gates, PolicyLoop enables teams to evaluate and promote prompt, retrieval, and routing updates offline with rigorous statistical guardrails.
+
+\bibliographystyle{plainnat}
+\bibliography{references}
+
+\end{document}

@@ -1,5 +1,7 @@
 # PolicyLoop
 
+[![CI](https://github.com/sushovan-gh/policyloop/actions/workflows/ci.yml/badge.svg)](https://github.com/sushovan-gh/policyloop/actions/workflows/ci.yml)
+
 **Closed-Loop Off-Policy Evaluation (OPE) and Failure-Mined Release Gating for Agentic and RAG Systems**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)

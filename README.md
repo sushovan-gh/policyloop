@@ -129,18 +129,9 @@ policyloop/
 └── paper/                 # arXiv-ready LaTeX paper (main.tex, references.bib, main.pdf, figures/)
 ```
 
-## Paper & Citation
+## Paper
 
 An accompanying technical paper draft is included in `paper/main.tex` (compiled to `paper/main.pdf`).
-
-```bibtex
-@misc{mandal2026policyloop,
-  title={PolicyLoop: Closed-Loop Off-Policy Evaluation and Failure-Mined Release Gating for Agentic and RAG Systems},
-  author={Mandal, Sushovan},
-  year={2026},
-  note={Independent Research, open-source software at https://github.com/sushovan-gh/policyloop}
-}
-```
 
 ## License
 
